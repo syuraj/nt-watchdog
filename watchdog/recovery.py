@@ -292,6 +292,11 @@ class RecoveryManager:
             except Exception:
                 remaining = 0
             if remaining > 0:
+                self._append_backoff_event(
+                    "nt_launch",
+                    int(self.runtime_state.get("nt_launch_failures", 0) or 0),
+                    remaining,
+                )
                 return {
                     "state": "degraded",
                     "action": "start_retry_wait",
@@ -312,6 +317,7 @@ class RecoveryManager:
                 "kind": "process_start", "status": "failed", "reason": reason,
                 "failure_count": failures, "retry_delay_sec": delay, "retry_at_utc": retry_at,
             })
+            self._append_backoff_event("nt_launch", failures, delay)
             return {
                 "state": "degraded",
                 "action": "start_failed",
@@ -448,6 +454,26 @@ class RecoveryManager:
         cap = max(base, int(getattr(self.config, "recovery_retry_max_sec", 1800) or 1800))
         return min(base * (2 ** min(max(0, failure_count - 1), 30)), cap)
 
+    @staticmethod
+    def _retry_at(delay_sec: int) -> str:
+        return datetime.fromtimestamp(time.time() + max(0, delay_sec), timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+
+    def _append_backoff_event(
+        self, retry_type: str, attempt: int, delay_sec: int, **extra: Any
+    ) -> None:
+        self.state_store.append_event(
+            {
+                "kind": "recovery_backoff",
+                "retry_type": retry_type,
+                "attempt": attempt,
+                "delay_sec": delay_sec,
+                "retry_at_utc": self._retry_at(delay_sec),
+                **extra,
+            }
+        )
+
     def handle_cycle(self, health: Dict[str, Any], runtime_snapshot: Dict[str, Any]) -> Dict[str, Any]:
         self.runtime_state = self.state_store.load_runtime_state()
 
@@ -456,8 +482,17 @@ class RecoveryManager:
         reason_str = ",".join(reasons) if isinstance(reasons, list) else str(reasons)
 
         if status == "ok":
-            self.runtime_state["restart_recovery_attempts"] = 0
-            self.runtime_state.pop("last_restart_completed_utc", None)
+            healthy_since = self.runtime_state.get("recovery_healthy_since_utc")
+            if not isinstance(healthy_since, str) or not healthy_since:
+                healthy_since = _utc_now()
+                self.runtime_state["recovery_healthy_since_utc"] = healthy_since
+            try:
+                healthy_elapsed = (
+                    datetime.now(timezone.utc)
+                    - datetime.fromisoformat(healthy_since.replace("Z", "+00:00"))
+                ).total_seconds()
+            except (TypeError, ValueError):
+                healthy_elapsed = 0
             prior_incident = self.runtime_state.get("last_incident_id", "")
             self.runtime_state["reconnect_failures"] = 0
             self.runtime_state.pop("bridge_unreachable_failures", None)
@@ -485,6 +520,22 @@ class RecoveryManager:
                         self._mark_strategy_enable_pending(reason, attempts=1)
             if not self.runtime_state.get("strategy_enable_pending"):
                 self._store_last_good_snapshot(runtime_snapshot, health)
+                stable_sec = max(1, int(getattr(self.config, "recovery_healthy_reset_sec", 300) or 300))
+                restart_attempts = int(self.runtime_state.get("restart_recovery_attempts", 0) or 0)
+                if healthy_elapsed >= stable_sec and restart_attempts > 0:
+                    self.runtime_state["restart_recovery_attempts"] = 0
+                    self.runtime_state.pop("last_restart_completed_utc", None)
+                    self.state_store.append_event(
+                        {
+                            "kind": "recovery_backoff_reset",
+                            "reason": "sustained_healthy",
+                            "healthy_duration_sec": int(healthy_elapsed),
+                            "previous_restart_attempts": restart_attempts,
+                        }
+                    )
+            else:
+                # Inactive strategies mean the recovery is still incomplete.
+                self.runtime_state.pop("recovery_healthy_since_utc", None)
             self._persist_runtime()
             if prior_incident:
                 # Log the resolution as an event but skip the Telegram send — a
@@ -507,6 +558,10 @@ class RecoveryManager:
             return result
 
         incident_id = self._get_incident_id()
+        # Any degraded cycle breaks the continuous healthy window. Preserve
+        # restart attempt count until health has stayed good long enough.
+        if self.runtime_state.pop("recovery_healthy_since_utc", None) is not None:
+            self._persist_runtime()
 
         # RDP-disconnect-induced UI freeze: a disconnected RDP session detaches the
         # virtual display driver, which suspends WPF Direct3D rendering. Main thread
@@ -592,6 +647,11 @@ class RecoveryManager:
                 attempts,
                 int(getattr(self.config, "no_connections_recovery_cooldown_sec", 300) or 300),
             )
+            self._append_backoff_event(
+                "no_connections_reconnect",
+                attempts,
+                result["sleep_override_sec"],
+            )
             return result
 
         # A launched NT process is not recovery. Wait for the full restart-round
@@ -599,6 +659,15 @@ class RecoveryManager:
         if self.runtime_state.get("restart_recovery_attempts", 0) and self.runtime_state.get("last_restart_completed_utc"):
             remaining = self._restart_cooldown_remaining()
             if remaining > 0:
+                self._append_backoff_event(
+                    "restart_round",
+                    int(self.runtime_state.get("restart_recovery_attempts", 0) or 0),
+                    remaining,
+                    configured_delay_sec=self._retry_delay(
+                        int(self.runtime_state.get("restart_recovery_attempts", 0) or 0),
+                        int(self.config.restart_cooldown_sec),
+                    ),
+                )
                 return {
                     "state": "degraded",
                     "action": "restart_backoff_wait",
@@ -622,6 +691,7 @@ class RecoveryManager:
                 "incident_id": incident_id,
                 "sleep_override_sec": self._retry_delay(failures, self.config.poll_interval_sec),
             }
+            self._append_backoff_event("bridge_unreachable", failures, result["sleep_override_sec"])
             return result
         if reconnect_ok:
             self.runtime_state["reconnect_failures"] = 0
@@ -690,6 +760,7 @@ class RecoveryManager:
                 "incident_id": incident_id,
                 "sleep_override_sec": sleep_override,
             }
+            self._append_backoff_event("reconnect", failures, sleep_override)
             result.update(notify_meta)
             return result
 
@@ -707,6 +778,18 @@ class RecoveryManager:
         # Count every restart attempt, including launches that fail. A process
         # launch alone does not mean the connection incident recovered.
         self._mark_restart()
+        restart_attempt = int(self.runtime_state.get("restart_recovery_attempts", 0) or 0)
+        restart_delay = self._retry_delay(restart_attempt, int(self.config.restart_cooldown_sec))
+        self.state_store.append_event(
+            {
+                "kind": "restart_attempt",
+                "incident_id": incident_id,
+                "attempt": restart_attempt,
+                "backoff_delay_sec": restart_delay,
+                "next_retry_at_utc": self._retry_at(restart_delay),
+                "reason": restart_reason,
+            }
+        )
         restarted = self.process_manager.restart(startup_grace_sec=self.config.startup_grace_sec)
         if restarted:
             self.runtime_state["reconnect_failures"] = 0

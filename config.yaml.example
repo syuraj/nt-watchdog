@@ -21,6 +21,7 @@ reconnect_attempt_limit: 10
 notification_cooldown_sec: 900
 no_connections_recovery_cooldown_sec: 300
 restart_cooldown_sec: 120
+recovery_healthy_reset_sec: 300
 
 # Recovery policy selected: flatten open positions, then recover.
 recovery_only_when_flat: false

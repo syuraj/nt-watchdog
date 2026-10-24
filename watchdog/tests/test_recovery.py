@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -185,12 +186,13 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(third["sleep_override_sec"], 60)
             self.assertEqual(state.load_runtime_state()["bridge_unreachable_failures"], 1)
 
-    def test_restart_cooldown_backoff_persists_until_health_recovers(self) -> None:
+    def test_restart_backoff_resets_only_after_sustained_healthy_state(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg = self._build_config(td)
             cfg.reconnect_attempt_limit = 3
             cfg.restart_cooldown_sec = 60
             cfg.recovery_retry_max_sec = 600
+            cfg.recovery_healthy_reset_sec = 300
             state = StateStore(cfg)
             runtime = state.load_runtime_state()
             now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -223,6 +225,13 @@ class RecoveryTests(unittest.TestCase):
             self.assertLessEqual(result["sleep_override_sec"], 120)
             self.assertEqual(process.restart_calls, 0)
 
+            manager.handle_cycle(health={"status": "ok", "reasons": []}, runtime_snapshot={})
+            runtime = state.load_runtime_state()
+            self.assertEqual(runtime["restart_recovery_attempts"], 2)
+            self.assertIn("recovery_healthy_since_utc", runtime)
+
+            runtime["recovery_healthy_since_utc"] = "2000-01-01T00:00:00Z"
+            state.save_runtime_state(runtime)
             manager.handle_cycle(health={"status": "ok", "reasons": []}, runtime_snapshot={})
             self.assertEqual(state.load_runtime_state()["restart_recovery_attempts"], 0)
 
@@ -259,12 +268,26 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(restarted["alert_skipped"])
             self.assertEqual(state.load_runtime_state()["restart_recovery_attempts"], 1)
 
+            events = [
+                json.loads(line)
+                for line in Path(cfg.events_log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restart_event = next(event for event in events if event.get("kind") == "restart_attempt")
+            self.assertEqual(restart_event["attempt"], 1)
+            self.assertEqual(restart_event["backoff_delay_sec"], 120)
+
             waiting = manager.handle_cycle(health=health, runtime_snapshot={"positions": []})
             self.assertEqual(waiting["action"], "restart_backoff_wait")
             self.assertGreaterEqual(waiting["sleep_override_sec"], 119)
             self.assertEqual(bridge.calls, 2)
             self.assertEqual(process.restart_calls, 1)
             self.assertEqual(len(notifier.events), 1)
+            events = [
+                json.loads(line)
+                for line in Path(cfg.events_log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            backoff_events = [event for event in events if event.get("kind") == "recovery_backoff"]
+            self.assertTrue(any(event.get("retry_type") == "restart_round" for event in backoff_events))
 
             runtime = state.load_runtime_state()
             runtime["last_restart_completed_utc"] = "2000-01-01T00:00:00Z"
@@ -278,6 +301,15 @@ class RecoveryTests(unittest.TestCase):
             waiting_again = manager.handle_cycle(health=health, runtime_snapshot={"positions": []})
             self.assertGreaterEqual(waiting_again["sleep_override_sec"], 239)
             self.assertEqual(len(notifier.events), 1)
+            events = [
+                json.loads(line)
+                for line in Path(cfg.events_log_path).read_text(encoding="utf-8").splitlines()
+            ]
+            restart_attempts = [event for event in events if event.get("kind") == "restart_attempt"]
+            self.assertEqual(
+                [(event["attempt"], event["backoff_delay_sec"]) for event in restart_attempts],
+                [(1, 120), (2, 240)],
+            )
 
     def test_stuck_triggers_rdp_redirect_before_reconnect(self) -> None:
         """When /healthz reports main_thread_unresponsive, watchdog should try

@@ -28,6 +28,7 @@ class WatchdogConfig:
     notification_cooldown_sec: int = 900
     no_connections_recovery_cooldown_sec: int = 300
     restart_cooldown_sec: int = 120
+    recovery_healthy_reset_sec: int = 300
     recovery_only_when_flat: bool = False
     nt_executable_path: str = r"C:\Program Files\NinjaTrader 8\bin\NinjaTrader.exe"
     nt_process_name: str = "NinjaTrader"
